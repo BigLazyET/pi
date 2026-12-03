@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-03
+
 ### Breaking Changes
 
 - Renamed OpenRouter's chat-completions image API from `openrouter-images` to `openrouter-chat-images`; `openrouter-images` now refers to OpenRouter's `POST <baseUrl>/images` endpoint

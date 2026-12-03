@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-03
+
 ### Breaking Changes
 
 - Documents are declared with `defineDocument` (was `defineState`) and read with `self.document(definition)` (was `self.state(definition)`); `DocumentDefinition` replaces `StateDefinition`. Declaration errors name a document (`A document name ...`, `document "notes" is declared twice`, `self.document is valid only in the factory`). Stored documents are unchanged: they are stored under their declared names. A contract's `state` members, `ref.state` and a job's `ctx.state` keep their names ([ERNDL-1374 Chord: defineState becomes defineDocument](https://linear.app/earendil/issue/ERNDL-1374)).
