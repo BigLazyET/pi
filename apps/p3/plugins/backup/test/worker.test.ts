@@ -1,13 +1,14 @@
 // The backup plugin on a session's worker (plugin tier): the store's outbox is turned on once the session is backed up,
 // and stays on when backup is turned off (the session is only paused); the uploads follow the server: paused
-// `no_target` while none is chosen, uploading once one is, a bookmark per target, paused `off` when backup is turned
-// off; what a person sent or an answer is urgent. A stand-in server serves `SessionBackup` with what the test sets.
+// `no_target` while none is chosen, uploading once one is (the worker kept busy meanwhile), a bookmark per target,
+// paused `off` when backup is turned off; a paused session's pending commits are dropped past 30 days;
+// what a person sent or an answer is urgent. A stand-in server serves `SessionBackup` with what the test sets.
 
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
 	arr,
@@ -27,9 +28,10 @@ import {
 	union,
 } from "@earendil-works/p3/v1";
 import { testPlugin } from "@earendil-works/p3/v1/testing";
-import { SessionHarness, WorkerRuntime } from "@earendil-works/p3/v1/worker";
+import { SessionHarness, WorkerBusy, WorkerRuntime } from "@earendil-works/p3/v1/worker";
 import { eventually } from "../../../test/until.ts";
 import { BackupStatus, SessionBackup } from "../contract.ts";
+import { MAX_PAUSE_MS } from "../pause.ts";
 import { followUrgent, isUrgentCommit } from "../worker.ts";
 
 /** The plugin's directory. */
@@ -60,6 +62,9 @@ const Value = local("backup-test.value", {
 		reports: method(obj({}), arr(BackupStatus)),
 	},
 });
+
+/** While set, the stand-in's `begin` waits for it: an upload held in flight. */
+let held: Promise<void> | undefined;
 
 /**
  * A stand-in server: `SessionBackup` for any worker, its `enabled` and `target` set through `Switch`, its reports kept.
@@ -103,7 +108,10 @@ const standIn = defineFacet((host) => {
 			device: constant("dev-test"),
 			target: value.target,
 			report: ({ status }, ctx) => value.report(status, ctx),
-			begin: async () => ({ kind: "result", result: { type: "created" } }),
+			begin: async () => {
+				await held;
+				return { kind: "result", result: { type: "created" } };
+			},
 			append: async () => null,
 			finish: async () => ({ type: "created" }),
 			abort: async () => null,
@@ -274,6 +282,30 @@ describe("the session's uploads", () => {
 		});
 	});
 
+	it("keep the worker busy while an upload is in flight", async () => {
+		await withWorkerFacet(async (t) => {
+			const busy = await t.host.registry(WorkerBusy, context);
+			const gate = Promise.withResolvers<void>();
+			held = gate.promise;
+			try {
+				await t.root(async (ctx) => (await ctx.get(Switch, {})).setTarget("t1", ctx), context);
+				await setEnabled(t, true);
+				await commit(t, 1);
+				await eventually(
+					() => busy.value,
+					(n) => n === 1,
+				);
+			} finally {
+				held = undefined;
+				gate.resolve();
+			}
+			await eventually(
+				() => busy.value,
+				(n) => n === 0,
+			);
+		});
+	});
+
 	it("pause when backup is turned off", async () => {
 		await withWorkerFacet(async (t) => {
 			await t.root(async (ctx) => (await ctx.get(Switch, {})).setTarget("t1", ctx), context);
@@ -284,6 +316,59 @@ describe("the session's uploads", () => {
 				() => reports(t),
 				(all) => all.some(({ state }) => state.kind === "paused" && state.reason === "off"),
 			);
+		});
+	});
+});
+
+describe("a paused session's outbox", () => {
+	it("is dropped when backup is turned off long after it paused, and forgotten once uploads run", async () => {
+		await withWorkerFacet(async (t) => {
+			const { dir, store } = (await t.host.registry(WorkerRuntime, context)).value;
+			const file = join(dir, "backup", "paused.json");
+			await setEnabled(t, true);
+			await eventually(
+				() => existsSync(file),
+				(written) => written,
+			);
+			await commit(t, 1);
+			await commit(t, 2);
+			// Paused 31 days ago: turning backup off checks, and drops both.
+			await writeFile(file, JSON.stringify({ since: Date.now() - 31 * 24 * 60 * 60 * 1000 }));
+			await setEnabled(t, false);
+			await eventually(
+				() => store.outbox?.floor,
+				(floor) => floor === store.lastSeq,
+			);
+			await t.root(async (ctx) => (await ctx.get(Switch, {})).setTarget("t1", ctx), context);
+			await setEnabled(t, true);
+			await eventually(
+				() => existsSync(file),
+				(written) => !written,
+			);
+		});
+	});
+
+	it("is dropped by a commit once the pause passed 30 days", async () => {
+		await withWorkerFacet(async (t) => {
+			const { dir, store } = (await t.host.registry(WorkerRuntime, context)).value;
+			mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+			try {
+				await setEnabled(t, true);
+				// Paused (no target) and recorded: from here only the commits' checks can drop.
+				await eventually(
+					() => existsSync(join(dir, "backup", "paused.json")),
+					(written) => written,
+				);
+				await commit(t, 1);
+				mock.timers.tick(MAX_PAUSE_MS);
+				await commit(t, 2);
+				await eventually(
+					() => store.outbox?.floor,
+					(floor) => floor === store.lastSeq,
+				);
+			} finally {
+				mock.timers.reset();
+			}
 		});
 	});
 });
